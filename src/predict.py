@@ -8,7 +8,7 @@ from pathlib import Path
 import joblib
 import pandas as pd
 
-from src.data_processing import FEATURES, build_customer_features, parse_times
+from src.data_processing import FEATURES, RAW_COLUMNS, build_customer_features, parse_times
 
 
 def predict(model, features):
@@ -18,6 +18,11 @@ def predict(model, features):
 
 def score_transactions(model, df):
     """Score customers as of the last transaction in the file."""
+    missing = [c for c in RAW_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing columns: {', '.join(missing)}")
+    if df.empty:
+        raise ValueError("The file has no transactions")
     features = build_customer_features(df, cutoff=parse_times(df).max())
     return features.assign(inactivity_probability=predict(model, features))
 

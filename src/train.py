@@ -113,7 +113,7 @@ def main():
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     model_path = output_dir / "model.joblib"
-    joblib.dump(model, model_path)
+    joblib.dump(model, model_path, compress=3)
     (output_dir / "metrics.json").write_text(json.dumps(report, indent=2))
 
     # MLflow reads MLFLOW_TRACKING_URI if set; otherwise it logs to a local file.

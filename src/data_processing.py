@@ -17,6 +17,7 @@ FEATURES = [
     "category_count",
     "credit_share",
 ]
+RAW_COLUMNS = ["CustomerId", "TransactionStartTime", "Amount", "Value", "ProductCategory"]
 SKEWED = ["transaction_count", "total_value", "active_days"]
 
 
