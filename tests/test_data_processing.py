@@ -1,28 +1,35 @@
 import pandas as pd
-# At the very top of tests/test_data_processing.py
-import sys, os
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from src.data_processing import compute_rfm, assign_high_risk
 
-def test_compute_rfm():
+from src.data_processing import assign_high_risk, build_pipeline, compute_rfm
+
+
+def test_compute_rfm_values():
     df = pd.DataFrame({
-        'CustomerId': [1, 1, 2],
-        'TransactionStartTime': ['2023-01-01', '2023-01-10', '2023-01-05'],
-        'TransactionId': [101, 102, 103],
-        'Amount': [100, 200, 300]
+        "CustomerId": [1, 1, 2],
+        "TransactionStartTime": ["2023-01-01", "2023-01-10", "2023-01-05"],
+        "TransactionId": [101, 102, 103],
+        "Amount": [100, 200, 300],
     })
-    snapshot_date = pd.to_datetime('2023-01-15')
-    rfm = compute_rfm(df, snapshot_date)
-    assert 'Recency' in rfm.columns
-    assert 'Frequency' in rfm.columns
-    assert 'Monetary' in rfm.columns
+    rfm = compute_rfm(df, "2023-01-15")
+    assert rfm.loc[1].to_dict() == {"Recency": 5, "Frequency": 2, "Monetary": 300}
+    assert rfm.loc[2].to_dict() == {"Recency": 10, "Frequency": 1, "Monetary": 300}
 
-def test_assign_high_risk():
+
+def test_default_snapshot_is_day_after_last_transaction(transactions):
+    assert compute_rfm(transactions)["Recency"].min() == 0
+
+
+def test_least_engaged_customers_are_high_risk():
     rfm = pd.DataFrame({
-        'Recency': [10, 5, 20],
-        'Frequency': [2, 5, 1],
-        'Monetary': [300, 500, 100]
-    }, index=[1,2,3])
+        "Recency": [1, 2, 40, 42, 88, 90],
+        "Frequency": [50, 52, 20, 22, 1, 2],
+        "Monetary": [9000, 9100, 4000, 4100, 100, 120],
+    }, index=list("abcdef"))
     result = assign_high_risk(rfm)
-    assert 'is_high_risk' in result.columns
-    assert set(result['is_high_risk'].unique()).issubset({0,1})
+    assert list(result.index[result["is_high_risk"] == 1]) == ["e", "f"]
+
+
+def test_pipeline_handles_unseen_category(transactions):
+    pipeline = build_pipeline().fit(transactions)
+    new = transactions.head(1).assign(ProductCategory="never_seen")
+    assert pipeline.transform(new).shape[0] == 1
