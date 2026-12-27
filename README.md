@@ -8,6 +8,8 @@ service, Docker and tests.
 > The project began as a credit risk model. The data has no loan repayments, so this version
 > predicts inactivity, an early warning sign, and **does not claim to predict loan default**.
 
+**[Try the live demo](https://customer-inactivity-prediction.streamlit.app)**
+
 ![Demo page ranking customers by inactivity risk](docs/demo.png)
 
 ## Results
@@ -84,3 +86,7 @@ curl -X POST http://localhost:8000/predict -H "Content-Type: application/json" -
 View experiments: `mlflow ui --backend-store-uri sqlite:///mlflow.db`
 
 Run tests: `python -m pytest tests/`
+
+## License
+
+[MIT](LICENSE). The Xente data is not covered and must be downloaded from Zindi.
