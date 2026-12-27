@@ -1,47 +1,33 @@
-from fastapi import FastAPI
-from pydantic import BaseModel
-import mlflow
-import mlflow.sklearn
+"""Run with: uvicorn src.api.main:app"""
+import os
+from contextlib import asynccontextmanager
+
 import joblib
 import pandas as pd
-import os
+from fastapi import FastAPI
 
-app = FastAPI()
-model = None
-preprocessor = None
+from src.api.pydantic_models import CustomerSummary, PredictionResponse
+from src.predict import predict as score
 
-@app.on_event("startup")
-def load_artifacts():
-    global model, preprocessor
-    mlflow.set_tracking_uri("http://127.0.0.1:5000")
 
-    MODEL_URI = "models:/best_model/Production"
-    model = mlflow.sklearn.load_model(MODEL_URI)
+@asynccontextmanager
+async def lifespan(app):
+    path = os.getenv("MODEL_PATH", "models/model.joblib")
+    if not os.path.exists(path):
+        raise RuntimeError(f"No model at {path}. Run `python -m src.train` first.")
+    app.state.model = joblib.load(path)
+    yield
 
-    preprocessor_path = os.path.join("checkpoints", "preprocessor.pkl")
-    if not os.path.exists(preprocessor_path):
-        raise FileNotFoundError("Preprocessor file missing. Did you run train.py first?")
-    
-    preprocessor = joblib.load(preprocessor_path)
 
-# ---- Define API schema ----
-class CustomerFeatures(BaseModel):
-    Amount: float
-    Value: float 
-    ProductCategory: str
-    ChannelId: str
-    CountryCode: str
-    txn_hour: int = 12
-    txn_day: int = 15
-    txn_month: int = 6
-    txn_year: int = 2023
+app = FastAPI(title="Customer Inactivity API", lifespan=lifespan)
 
-class PredictionResponse(BaseModel):
-    risk_probability: float
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
 
 @app.post("/predict", response_model=PredictionResponse)
-def predict(features: CustomerFeatures):
-    data = pd.DataFrame([features.dict()])
-    processed_data = preprocessor.transform(data)
-    prob = model.predict_proba(processed_data)[0][1]
-    return PredictionResponse(risk_probability=round(prob, 4))
+def predict(customer: CustomerSummary):
+    probability = score(app.state.model, pd.DataFrame([customer.model_dump()]))[0]
+    return PredictionResponse(inactivity_probability=round(float(probability), 4))

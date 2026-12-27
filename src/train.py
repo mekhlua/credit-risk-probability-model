@@ -1,118 +1,139 @@
-import os
-import sys
+"""Train the customer inactivity model.
+
+Usage: python -m src.train --data data/raw/training.csv
+"""
+import argparse
+import json
+from pathlib import Path
+
 import joblib
 import mlflow
-import mlflow.sklearn
 import pandas as pd
-from sklearn.model_selection import train_test_split, GridSearchCV
-from sklearn.linear_model import LogisticRegression
+from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
+from sklearn.inspection import permutation_importance
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    average_precision_score,
+    brier_score_loss,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
+from sklearn.pipeline import Pipeline
 
-# Fix import path
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from src.data_processing import build_pipeline, compute_rfm, assign_high_risk
+from src.data_processing import build_dataset, build_preprocessor
 
-# MLflow setup
-mlflow.set_tracking_uri("http://127.0.0.1:5000")
-mlflow.set_experiment("credit_risk_experiment")
+SEED = 42
 
-DEBUG_MODE = True
-CHECKPOINT_DIR = "checkpoints"
-os.makedirs(CHECKPOINT_DIR, exist_ok=True)
 
-def evaluate_model(model, X_test, y_test):
-    y_pred = model.predict(X_test)
+def candidate_models(quick=False):
+    """Return {name: (pipeline, parameter grid)}."""
+    def pipeline(model, columns=None):
+        return Pipeline([("features", build_preprocessor(columns)), ("model", model)])
+
+    forest = RandomForestClassifier(n_estimators=20 if quick else 300, random_state=SEED)
     return {
-        "accuracy": accuracy_score(y_test, y_pred),
-        "precision": precision_score(y_test, y_pred),
-        "recall": recall_score(y_test, y_pred),
-        "f1": f1_score(y_test, y_pred),
-        "roc_auc": roc_auc_score(y_test, y_pred)
+        "baseline": (pipeline(DummyClassifier(strategy="prior")), {}),
+        "recency_only": (pipeline(LogisticRegression(), ["days_since_last"]), {}),
+        "logreg": (
+            pipeline(LogisticRegression(max_iter=1000)),
+            {"model__alpha": [1] if quick else [0.1, 1, 10]},
+        ),
+        "random_forest": (
+            pipeline(forest),
+            {"model__max_depth": [4] if quick else [4, 6, 8]},
+        ),
     }
 
-def train_models(X, y, pipeline):
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
 
-    if DEBUG_MODE:
-        models = {
-            "logreg": (LogisticRegression(max_iter=200), {"C": [1]}),
-            "rf": (RandomForestClassifier(max_depth=5), {"n_estimators": [10]})
+def evaluate(model, X, y):
+    prob = model.predict_proba(X)[:, 1]
+    pred = (prob >= 0.5).astype(int)
+    return {
+        "roc_auc": roc_auc_score(y, prob),
+        "pr_auc": average_precision_score(y, prob),
+        "brier": brier_score_loss(y, prob),
+        "precision": precision_score(y, pred, zero_division=0),
+        "recall": recall_score(y, pred, zero_division=0),
+        "f1": f1_score(y, pred, zero_division=0),
+    }
+
+
+def train(df, quick=False):
+    """Train all candidates and return (best model, report)."""
+    X, y = build_dataset(df)
+    # One row per customer, so no customer can be on both sides of the split.
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, stratify=y, random_state=SEED
+    )
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+
+    results, fitted = {}, {}
+    for name, (pipeline, grid) in candidate_models(quick).items():
+        search = GridSearchCV(pipeline, grid, scoring="roc_auc", cv=cv)
+        search.fit(X_train, y_train)
+        fitted[name] = search.best_estimator_
+        results[name] = {
+            "params": search.best_params_,
+            "cv_roc_auc": search.best_score_,
+            "cv_std": search.cv_results_["std_test_score"][search.best_index_],
+            **evaluate(search.best_estimator_, X_test, y_test),
         }
-        cv_folds = 2
-    else:
-        models = {
-            "logreg": (LogisticRegression(max_iter=500), {"C": [0.1, 1, 10]}),
-            "rf": (RandomForestClassifier(max_depth=10), {"n_estimators": [50, 100]})
-        }
-        cv_folds = 3
 
-    best_models = {}
-    results = {}
+    # Choose on cross-validation, so the test score stays an honest final check.
+    best = max(results, key=lambda name: results[name]["cv_roc_auc"])
+    importance = permutation_importance(
+        fitted[best], X_test, y_test, scoring="roc_auc",
+        n_repeats=3 if quick else 10, random_state=SEED,
+    )
+    report = {
+        "customers": len(X),
+        "test_customers": len(X_test),
+        "inactive_rate": float(y.mean()),
+        "best_model": best,
+        "results": results,
+        "importance": dict(zip(X.columns, importance.importances_mean.tolist())),
+    }
+    return fitted[best], report
 
-    with mlflow.start_run() as run:
-        for name, (model, params) in models.items():
-            checkpoint_path = os.path.join(CHECKPOINT_DIR, f"{name}_best.pkl")
-            if os.path.exists(checkpoint_path):
-                print(f"Loading checkpoint for {name}...")
-                best_model = joblib.load(checkpoint_path)
-            else:
-                print(f"Training {name}...")
-                grid = GridSearchCV(model, params, cv=cv_folds, n_jobs=1)
-                grid.fit(X_train, y_train)
-                best_model = grid.best_estimator_
-                joblib.dump(best_model, checkpoint_path)
 
-            metrics = evaluate_model(best_model, X_test, y_test)
-            results[name] = metrics
-            best_models[name] = best_model
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", default="data/raw/training.csv")
+    parser.add_argument("--output-dir", default="models")
+    parser.add_argument("--quick", action="store_true", help="small models, for a fast check")
+    args = parser.parse_args()
 
-            print(f"\n{name} Metrics:")
-            for k, v in metrics.items():
-                print(f"{k}: {v:.4f}")
+    model, report = train(pd.read_csv(args.data), args.quick)
+    best, results = report["best_model"], report["results"]
 
-        # Select best model
-        final_model_name = max(results, key=lambda m: results[m]["f1"])
-        final_model = best_models[final_model_name]
-        print(f"\nBest model: {final_model_name}")
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model_path = output_dir / "model.joblib"
+    joblib.dump(model, model_path)
+    (output_dir / "metrics.json").write_text(json.dumps(report, indent=2))
 
-        # Log parameters & metrics
-        mlflow.log_param("chosen_model", final_model_name)
-        for k, v in results[final_model_name].items():
-            mlflow.log_metric(k, v)
+    # MLflow reads MLFLOW_TRACKING_URI if set; otherwise it logs to a local file.
+    if not mlflow.is_tracking_uri_set():
+        mlflow.set_tracking_uri("sqlite:///mlflow.db")
+    mlflow.set_experiment("customer_inactivity")
+    for name, result in results.items():
+        with mlflow.start_run(run_name=name):
+            mlflow.log_params(result["params"])
+            mlflow.log_metrics({k: v for k, v in result.items() if k != "params"})
+            if name == best:
+                mlflow.set_tag("selected", "true")
+                mlflow.log_artifact(str(model_path))
 
-        # Log preprocessor
-        preprocessor_path = os.path.join(CHECKPOINT_DIR, "preprocessor.pkl")
-        joblib.dump(pipeline, preprocessor_path)
-        mlflow.log_artifact(preprocessor_path, artifact_path="preprocessor")
+    table = pd.DataFrame(results).T.drop(columns="params").astype(float).round(3)
+    print(f"{report['customers']} customers, {report['inactive_rate']:.1%} inactive")
+    print(table.to_string())
+    print(pd.Series(report["importance"]).sort_values(ascending=False).round(3).to_string())
+    print(f"Best model: {best} -> {model_path}")
 
-        # Log and register the model
-        mlflow.sklearn.log_model(sk_model=final_model, artifact_path="model")
-        model_uri = f"runs:/{run.info.run_id}/model"
-        mlflow.register_model(model_uri, "best_model")
-
-    return final_model
 
 if __name__ == "__main__":
-    raw_data = pd.read_csv("data/raw/data (1).csv")
-    raw_data.columns = raw_data.columns.astype(str)
-
-    pipeline = build_pipeline()
-    processed_features = pipeline.fit_transform(raw_data)
-
-    snapshot_date = pd.to_datetime("2023-12-31")
-    rfm = compute_rfm(raw_data, snapshot_date)
-    rfm = assign_high_risk(rfm)
-
-    processed_df = pd.DataFrame(processed_features.toarray() if hasattr(processed_features, "toarray") else processed_features)
-    processed_df["CustomerId"] = raw_data["CustomerId"]
-    processed_df = processed_df.merge(rfm, left_on="CustomerId", right_index=True)
-    processed_df.columns = processed_df.columns.astype(str)
-    X = processed_df.drop(columns=["is_high_risk", "CustomerId", "cluster"], errors="ignore")
-    y = processed_df["is_high_risk"]
-    X = X.apply(pd.to_numeric, errors="coerce").fillna(0)
-
-    os.makedirs("data/processed", exist_ok=True)
-    processed_df.to_csv("data/processed/processed_data.csv", index=False)
-
-    train_models(X, y, pipeline)
+    main()
