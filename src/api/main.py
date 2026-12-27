@@ -6,7 +6,7 @@ import joblib
 import pandas as pd
 from fastapi import FastAPI
 
-from src.api.pydantic_models import PredictionResponse, Transaction
+from src.api.pydantic_models import CustomerSummary, PredictionResponse
 from src.predict import predict as score
 
 
@@ -19,7 +19,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title="Credit Risk API", lifespan=lifespan)
+app = FastAPI(title="Customer Inactivity API", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -28,6 +28,6 @@ def health():
 
 
 @app.post("/predict", response_model=PredictionResponse)
-def predict(transaction: Transaction):
-    scored = score(app.state.model, pd.DataFrame([transaction.model_dump()]))
-    return PredictionResponse(risk_probability=round(scored["risk_probability"].iloc[0], 4))
+def predict(customer: CustomerSummary):
+    probability = score(app.state.model, pd.DataFrame([customer.model_dump()]))[0]
+    return PredictionResponse(inactivity_probability=round(float(probability), 4))
