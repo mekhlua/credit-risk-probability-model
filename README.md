@@ -2,11 +2,13 @@
 
 Predicts which e-commerce customers will make **no transactions in the next 30 days**, using
 data from [Xente](https://zindi.africa/competitions/xente-fraud-detection-challenge/data), a
-Ugandan platform. It includes a training pipeline, MLflow tracking, a FastAPI service, Docker
-and tests.
+Ugandan platform. It includes a training pipeline, MLflow tracking, a demo page, a FastAPI
+service, Docker and tests.
 
 > The project began as a credit risk model. The data has no loan repayments, so this version
 > predicts inactivity, an early warning sign, and **does not claim to predict loan default**.
+
+![Demo page ranking customers by inactivity risk](docs/demo.png)
 
 ## Results
 
@@ -50,20 +52,25 @@ transaction says too little about a person, so the problem was redesigned.
 
 ## Run it
 
-Download the training file from
-[Zindi](https://zindi.africa/competitions/xente-fraud-detection-challenge/data) and save it as
-`data/raw/training.csv`. The data is not included in this repository.
+To try the demo page, no data is needed because the trained model is included:
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+streamlit run app/streamlit_app.py
+```
 
+To train it yourself, download the training file from
+[Zindi](https://zindi.africa/competitions/xente-fraud-detection-challenge/data) and save it as
+`data/raw/training.csv`. The data is not included in this repository.
+
+```bash
 python -m src.train                     # writes models/model.joblib and models/metrics.json
 python -m src.predict --input data/raw/training.csv --output data/predicted/scores.csv
 uvicorn src.api.main:app                # docs at http://localhost:8000/docs
 ```
 
-To run the API in Docker, train first, then use `docker compose up --build`.
+To run the API in Docker, use `docker compose up --build`.
 
 Example request:
 
