@@ -1,102 +1,67 @@
-"""Feature pipeline and proxy-label construction."""
+"""Build customer features from the past and an inactivity label from the future."""
+import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.cluster import KMeans
 from sklearn.compose import ColumnTransformer
-from sklearn.impute import SimpleImputer
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
-# Raw columns the model needs. The API and predict.py use this same list.
-RAW_FEATURES = [
-    "Amount",
-    "Value",
-    "ProductCategory",
-    "ChannelId",
-    "ProviderId",
-    "PricingStrategy",
-    "TransactionStartTime",
+WINDOW_DAYS = 30
+
+# One row per customer. The API and predict.py use this same list.
+FEATURES = [
+    "days_since_last",
+    "days_since_first",
+    "transaction_count",
+    "total_value",
+    "active_days",
+    "category_count",
+    "credit_share",
 ]
-NUM_FEATURES = ["Amount", "Value", "txn_hour", "txn_dayofweek"]
-CAT_FEATURES = ["ProductCategory", "ChannelId", "ProviderId", "PricingStrategy"]
+SKEWED = ["transaction_count", "total_value", "active_days"]
 
 
-class DateFeatures(BaseEstimator, TransformerMixin):
-    """Turn TransactionStartTime into hour and day of week.
-
-    Month and year are left out on purpose: they reveal how recent the
-    transaction is, and recency is part of the label definition.
-    """
-
-    def fit(self, X, y=None):
-        return self
-
-    def transform(self, X):
-        X = X.copy()
-        times = pd.to_datetime(X["TransactionStartTime"], utc=True)
-        X["txn_hour"] = times.dt.hour
-        X["txn_dayofweek"] = times.dt.day_of_week
-        return X
+def parse_times(df):
+    return pd.to_datetime(df["TransactionStartTime"], utc=True)
 
 
-def build_pipeline():
-    """Build the (unfitted) preprocessing pipeline."""
-    num_pipeline = Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("scaler", StandardScaler()),
-    ])
-    cat_pipeline = Pipeline([
-        ("imputer", SimpleImputer(strategy="most_frequent")),
-        ("encoder", OneHotEncoder(handle_unknown="ignore")),
-    ])
-    preprocessor = ColumnTransformer([
-        ("num", num_pipeline, NUM_FEATURES),
-        ("cat", cat_pipeline, CAT_FEATURES),
-    ])
-    return Pipeline([
-        ("date_features", DateFeatures()),
-        ("preprocessor", preprocessor),
-    ])
+def build_customer_features(df, cutoff):
+    """Summarise each customer using only transactions up to the cutoff."""
+    times = parse_times(df)
+    past = df.assign(
+        time=times, day=times.dt.floor("D"), is_credit=df["Amount"] < 0
+    )[times <= cutoff]
+    grouped = past.groupby("CustomerId")
+    features = pd.DataFrame({
+        "days_since_last": (cutoff - grouped["time"].max()).dt.days,
+        "days_since_first": (cutoff - grouped["time"].min()).dt.days,
+        "transaction_count": grouped.size(),
+        "total_value": grouped["Value"].sum(),
+        "active_days": grouped["day"].nunique(),
+        "category_count": grouped["ProductCategory"].nunique(),
+        "credit_share": grouped["is_credit"].mean(),
+    })
+    return features[FEATURES]
 
 
-def get_snapshot_date(df):
-    """Return the day after the last transaction."""
-    times = pd.to_datetime(df["TransactionStartTime"], utc=True)
-    return times.max().normalize() + pd.Timedelta(days=1)
-
-
-def compute_rfm(df, snapshot_date=None):
-    """Compute Recency, Frequency and Monetary value for each customer."""
-    if snapshot_date is None:
-        snapshot_date = get_snapshot_date(df)
-    snapshot_date = pd.to_datetime(snapshot_date, utc=True)
-    df = df.assign(
-        TransactionStartTime=pd.to_datetime(df["TransactionStartTime"], utc=True)
+def build_dataset(df, window_days=WINDOW_DAYS):
+    """Return (features, label). Label 1 = no transactions in the last window_days."""
+    times = parse_times(df)
+    cutoff = times.max() - pd.Timedelta(days=window_days)
+    features = build_customer_features(df, cutoff)
+    active_later = set(df.loc[times > cutoff, "CustomerId"])
+    label = pd.Series(
+        [int(c not in active_later) for c in features.index],
+        index=features.index, name="is_inactive",
     )
-    rfm = df.groupby("CustomerId").agg(
-        last_seen=("TransactionStartTime", "max"),
-        Frequency=("TransactionId", "count"),
-        Monetary=("Amount", "sum"),
-    )
-    rfm.insert(0, "Recency", (snapshot_date - rfm.pop("last_seen")).dt.days)
-    return rfm
+    return features, label
 
 
-def assign_high_risk(rfm, n_clusters=3, random_state=42):
-    """Label the least engaged customer cluster as high risk (proxy label)."""
-    columns = ["Recency", "Frequency", "Monetary"]
-    scaled = pd.DataFrame(
-        StandardScaler().fit_transform(rfm[columns]), index=rfm.index, columns=columns
-    )
-    kmeans = KMeans(n_clusters=n_clusters, random_state=random_state, n_init=10)
-    clusters = kmeans.fit_predict(scaled)
-
-    # Compare on the scaled values, so that Monetary does not drown the others.
-    centers = scaled.groupby(clusters).mean()
-    engagement = centers["Frequency"] + centers["Monetary"] - centers["Recency"]
-    high_risk_cluster = engagement.idxmin()
-
-    return pd.DataFrame(
-        {"is_high_risk": (clusters == high_risk_cluster).astype(int), "cluster": clusters},
-        index=rfm.index,
-    )
+def build_preprocessor(columns=None):
+    """Scale features, taking logs of the very skewed ones first."""
+    columns = columns or FEATURES
+    skewed = [c for c in columns if c in SKEWED]
+    other = [c for c in columns if c not in SKEWED]
+    return ColumnTransformer([
+        ("skewed", make_pipeline(FunctionTransformer(np.log1p), StandardScaler()), skewed),
+        ("other", StandardScaler(), other),
+    ])

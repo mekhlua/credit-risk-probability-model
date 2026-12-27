@@ -29,4 +29,4 @@ def transactions():
 
 @pytest.fixture(scope="session")
 def trained(transactions):
-    return train(transactions, quick=True, n_jobs=1)
+    return train(transactions, quick=True)

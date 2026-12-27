@@ -1,6 +1,6 @@
-"""Score a CSV of transactions.
+"""Score every customer in a CSV of raw transactions.
 
-Usage: python -m src.predict --input new.csv --output predictions.csv
+Usage: python -m src.predict --input transactions.csv --output scores.csv
 """
 import argparse
 from pathlib import Path
@@ -8,15 +8,18 @@ from pathlib import Path
 import joblib
 import pandas as pd
 
-from src.data_processing import RAW_FEATURES
+from src.data_processing import FEATURES, build_customer_features, parse_times
 
 
-def predict(model, df):
-    """Return a copy of df with a risk_probability column."""
-    missing = [c for c in RAW_FEATURES if c not in df.columns]
-    if missing:
-        raise ValueError(f"Missing columns: {missing}")
-    return df.assign(risk_probability=model.predict_proba(df[RAW_FEATURES])[:, 1])
+def predict(model, features):
+    """Return the probability of 30-day inactivity for each row of features."""
+    return model.predict_proba(features[FEATURES])[:, 1]
+
+
+def score_transactions(model, df):
+    """Score customers as of the last transaction in the file."""
+    features = build_customer_features(df, cutoff=parse_times(df).max())
+    return features.assign(inactivity_probability=predict(model, features))
 
 
 def main():
@@ -26,10 +29,10 @@ def main():
     parser.add_argument("--model", default="models/model.joblib")
     args = parser.parse_args()
 
-    scored = predict(joblib.load(args.model), pd.read_csv(args.input))
+    scored = score_transactions(joblib.load(args.model), pd.read_csv(args.input))
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    scored.to_csv(args.output, index=False)
-    print(f"Scored {len(scored)} rows -> {args.output}")
+    scored.to_csv(args.output)
+    print(f"Scored {len(scored)} customers -> {args.output}")
 
 
 if __name__ == "__main__":

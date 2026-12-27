@@ -1,35 +1,42 @@
 import pandas as pd
+import pytest
 
-from src.data_processing import assign_high_risk, build_pipeline, compute_rfm
+from src.data_processing import FEATURES, build_customer_features, build_dataset
 
 
-def test_compute_rfm_values():
-    df = pd.DataFrame({
-        "CustomerId": [1, 1, 2],
-        "TransactionStartTime": ["2023-01-01", "2023-01-10", "2023-01-05"],
-        "TransactionId": [101, 102, 103],
-        "Amount": [100, 200, 300],
+@pytest.fixture
+def small():
+    return pd.DataFrame({
+        "CustomerId": ["a", "a", "a", "b", "c"],
+        "TransactionStartTime": [
+            "2019-01-01T08:00:00Z", "2019-01-01T20:00:00Z", "2019-02-20T08:00:00Z",
+            "2019-01-05T08:00:00Z", "2019-02-25T08:00:00Z",
+        ],
+        "Amount": [100, -50, 10, 30, 5],
+        "Value": [100, 50, 10, 30, 5],
+        "ProductCategory": ["airtime", "tv", "tv", "tv", "tv"],
     })
-    rfm = compute_rfm(df, "2023-01-15")
-    assert rfm.loc[1].to_dict() == {"Recency": 5, "Frequency": 2, "Monetary": 300}
-    assert rfm.loc[2].to_dict() == {"Recency": 10, "Frequency": 1, "Monetary": 300}
 
 
-def test_default_snapshot_is_day_after_last_transaction(transactions):
-    assert compute_rfm(transactions)["Recency"].min() == 0
+def test_feature_values(small):
+    row = build_customer_features(small, pd.Timestamp("2019-01-11T08:00:00Z")).loc["a"]
+    assert row.to_dict() == {
+        "days_since_last": 9, "days_since_first": 10, "transaction_count": 2,
+        "total_value": 150, "active_days": 1, "category_count": 2, "credit_share": 0.5,
+    }
 
 
-def test_least_engaged_customers_are_high_risk():
-    rfm = pd.DataFrame({
-        "Recency": [1, 2, 40, 42, 88, 90],
-        "Frequency": [50, 52, 20, 22, 1, 2],
-        "Monetary": [9000, 9100, 4000, 4100, 100, 120],
-    }, index=list("abcdef"))
-    result = assign_high_risk(rfm)
-    assert list(result.index[result["is_high_risk"] == 1]) == ["e", "f"]
+def test_label_comes_from_the_future_window(small):
+    X, y = build_dataset(small)
+    # a returned later, b did not, and c was unknown at the cutoff.
+    assert y.to_dict() == {"a": 0, "b": 1}
+    assert list(X.columns) == FEATURES
 
 
-def test_pipeline_handles_unseen_category(transactions):
-    pipeline = build_pipeline().fit(transactions)
-    new = transactions.head(1).assign(ProductCategory="never_seen")
-    assert pipeline.transform(new).shape[0] == 1
+def test_features_never_use_future_transactions(transactions):
+    X, _ = build_dataset(transactions)
+    times = pd.to_datetime(transactions["TransactionStartTime"], utc=True)
+    cutoff = times.max() - pd.Timedelta(days=30)
+    changed = transactions.copy()
+    changed.loc[times > cutoff, ["Amount", "Value"]] = 10**9
+    pd.testing.assert_frame_equal(X, build_dataset(changed)[0])

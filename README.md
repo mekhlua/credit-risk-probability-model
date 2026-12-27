@@ -1,45 +1,52 @@
-# Credit Risk Probability Model
+# Customer Inactivity Model
 
-Estimates how likely a customer is to be high risk, using e-commerce transactions from
-[Xente](https://zindi.africa/competitions/xente-fraud-detection-challenge/data), a Ugandan
-platform. It includes a training pipeline, MLflow tracking, a FastAPI service, Docker and tests.
+Predicts which e-commerce customers will make **no transactions in the next 30 days**, using
+data from [Xente](https://zindi.africa/competitions/xente-fraud-detection-challenge/data), a
+Ugandan platform. It includes a training pipeline, MLflow tracking, a FastAPI service, Docker
+and tests.
+
+> The project began as a credit risk model. The data has no loan repayments, so this version
+> predicts inactivity, an early warning sign, and **does not claim to predict loan default**.
 
 ## Results
 
-Trained on 95,662 transactions from 3,742 customers. Scores are on held-out customers.
+2,710 customers, 62% of whom became inactive. Test scores are on 542 held-out customers.
 
-| Model | CV ROC-AUC | Test ROC-AUC | Test PR-AUC |
+| Model | CV ROC-AUC | Test ROC-AUC | Test F1 |
 |---|---|---|---|
-| Baseline (no skill) | 0.500 | 0.500 | 0.116 |
-| Logistic regression | 0.558 | 0.477 | 0.140 |
-| **Random forest (selected)** | **0.595** | **0.581** | **0.153** |
+| Baseline (no skill) | 0.500 | 0.500 | 0.765 |
+| Days since last transaction only | 0.799 | 0.848 | 0.819 |
+| Logistic regression | 0.852 | 0.870 | 0.847 |
+| **Random forest (selected)** | **0.871** | **0.875** | **0.849** |
 
-**This is a weak model.** At a 0.5 threshold it finds only about 1% of high-risk transactions.
-A single transaction says little about a customer. An earlier version split the data by
-transaction, so the same customers appeared in training and test, which made scores look better
-than they were.
+- Days since the last transaction is by far the most important feature.
+- Logistic regression is almost as good and easier to explain, so it is a sensible choice where
+  decisions must be justified.
+- The baseline F1 is high because most customers become inactive. ROC-AUC is the fairer measure.
 
-**Next step:** use each customer's past behaviour to predict whether they become inactive in a
-later time window.
+## What went wrong first
+
+The first version labelled customers with K-Means on recency, frequency and spending, then
+predicted that label from single transactions. The same customers appeared in training and test,
+which inflated the score. With customers kept separate, test ROC-AUC was only 0.58. One
+transaction says too little about a person, so the problem was redesigned.
 
 ## How it works
 
-1. **Proxy label.** The data has no "default" column. Customers are grouped by Recency,
-   Frequency and Monetary value (RFM) with K-Means, and the least engaged group is
-   labelled high risk.
-2. **Features.** Amount, value, product category, channel, provider, pricing strategy, hour
-   and day of week. Customer totals and transaction month are left out because they would
-   reveal the label.
-3. **Split by customer.** No customer appears in both the training and test data.
-4. **Model choice.** A no-skill baseline, logistic regression and random forest are compared
-   with cross-validation. The test set is only used for the final scores.
+```
+|---- about 60 days: build features ----|---- last 30 days: label ----|
+                                      cutoff
+```
+
+1. **Features** use only transactions up to the cutoff: days since last and first transaction,
+   number of transactions, total value, active days, product categories, and share of credits.
+2. **Label** is 1 if the customer has no transactions after the cutoff.
+3. **Model choice** uses 5-fold cross-validation. The test set is only used for final scores.
 
 ## Limitations
 
-- The label measures low engagement, **not real loan default**. Real repayment data would be
-  needed before using this for lending decisions.
-- K-Means labels are computed from all customers, so test scores show how well the model
-  recovers this proxy, not how well it predicts future default.
+- The data covers 90 days and one cutoff date, so results in other seasons are untested.
+- Inactivity is not default. Lending decisions would need real repayment data.
 
 ## Run it
 
@@ -62,18 +69,11 @@ Example request:
 
 ```bash
 curl -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d '{
-  "Amount": 1000, "Value": 1000, "ProductCategory": "airtime",
-  "ChannelId": "ChannelId_3", "ProviderId": "ProviderId_6",
-  "PricingStrategy": 2, "TransactionStartTime": "2019-01-15T10:30:00Z"
+  "days_since_last": 5, "days_since_first": 45, "transaction_count": 12,
+  "total_value": 40000, "active_days": 8, "category_count": 2, "credit_share": 0.4
 }'
 ```
 
 View experiments: `mlflow ui --backend-store-uri sqlite:///mlflow.db`
 
 Run tests: `python -m pytest tests/`
-
-## Why interpretability matters
-
-Basel II expects banks to measure risk carefully and explain their models. Logistic regression
-is easier to explain and audit; a random forest can be more accurate but is harder to justify.
-This project compares both.
