@@ -1,29 +1,79 @@
-## Credit Scoring Business Understanding
+# Customer Inactivity Model
 
-### 1. Basel II Accord and Model Interpretability
-The Basel II Accord emphasizes rigorous risk measurement and regulatory compliance. This requires credit risk models to be interpretable and well-documented, ensuring transparency for audits and regulatory reviews. Interpretable models allow financial institutions to justify lending decisions and manage risk exposure effectively.
+Predicts which e-commerce customers will make **no transactions in the next 30 days**, using
+data from [Xente](https://zindi.africa/competitions/xente-fraud-detection-challenge/data), a
+Ugandan platform. It includes a training pipeline, MLflow tracking, a FastAPI service, Docker
+and tests.
 
-### 2. Proxy Variable for Credit Risk
-Since our dataset lacks a direct "default" label, we must create a proxy variable (e.g., high-risk customers based on engagement metrics). This is necessary to train and evaluate models. However, predictions based on proxies may not fully capture true default risk, introducing potential business risks such as misclassification and regulatory scrutiny.
+> The project began as a credit risk model. The data has no loan repayments, so this version
+> predicts inactivity, an early warning sign, and **does not claim to predict loan default**.
 
-### 3. Model Trade-offs in Regulated Contexts
-Simple models (e.g., Logistic Regression with WoE) offer interpretability and regulatory acceptance but may sacrifice predictive power. Complex models (e.g., Gradient Boosting) can improve accuracy but are harder to interpret and justify. In regulated environments, the trade-off is between transparency and performance, with a preference for models that balance both.
+## Results
 
-Run tests:
-pytest -v --tb=short tests/
+2,710 customers, 62% of whom became inactive. Test scores are on 542 held-out customers.
 
-🧪 CI/CD Pipeline
-This repo uses GitHub Actions for:
-   flake8 linting on src/
-  pytest for test execution
- Workflow defined in .github/workflows/ci.yml
+| Model | CV ROC-AUC | Test ROC-AUC | Test F1 |
+|---|---|---|---|
+| Baseline (no skill) | 0.500 | 0.500 | 0.765 |
+| Days since last transaction only | 0.799 | 0.848 | 0.819 |
+| Logistic regression | 0.852 | 0.870 | 0.847 |
+| **Random forest (selected)** | **0.871** | **0.875** | **0.849** |
 
- 📈 Future Improvements
- 
-   Add SHAP-based model explainability
+- Days since the last transaction is by far the most important feature.
+- Logistic regression is almost as good and easier to explain, so it is a sensible choice where
+  decisions must be justified.
+- The baseline F1 is high because most customers become inactive. ROC-AUC is the fairer measure.
 
-   Integrate MLflow experiment tracking
+## What went wrong first
 
-   Deploy scoring service using FastAPI
+The first version labelled customers with K-Means on recency, frequency and spending, then
+predicted that label from single transactions. The same customers appeared in training and test,
+which inflated the score. With customers kept separate, test ROC-AUC was only 0.58. One
+transaction says too little about a person, so the problem was redesigned.
 
+## How it works
 
+```
+|---- about 60 days: build features ----|---- last 30 days: label ----|
+                                      cutoff
+```
+
+1. **Features** use only transactions up to the cutoff: days since last and first transaction,
+   number of transactions, total value, active days, product categories, and share of credits.
+2. **Label** is 1 if the customer has no transactions after the cutoff.
+3. **Model choice** uses 5-fold cross-validation. The test set is only used for final scores.
+
+## Limitations
+
+- The data covers 90 days and one cutoff date, so results in other seasons are untested.
+- Inactivity is not default. Lending decisions would need real repayment data.
+
+## Run it
+
+Download the training file from
+[Zindi](https://zindi.africa/competitions/xente-fraud-detection-challenge/data) and save it as
+`data/raw/training.csv`. The data is not included in this repository.
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+python -m src.train                     # writes models/model.joblib and models/metrics.json
+python -m src.predict --input data/raw/training.csv --output data/predicted/scores.csv
+uvicorn src.api.main:app                # docs at http://localhost:8000/docs
+```
+
+To run the API in Docker, train first, then use `docker compose up --build`.
+
+Example request:
+
+```bash
+curl -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d '{
+  "days_since_last": 5, "days_since_first": 45, "transaction_count": 12,
+  "total_value": 40000, "active_days": 8, "category_count": 2, "credit_share": 0.4
+}'
+```
+
+View experiments: `mlflow ui --backend-store-uri sqlite:///mlflow.db`
+
+Run tests: `python -m pytest tests/`

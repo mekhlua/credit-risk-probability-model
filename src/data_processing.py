@@ -1,78 +1,67 @@
+"""Build customer features from the past and an inactivity label from the future."""
+import numpy as np
 import pandas as pd
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
-from sklearn.impute import SimpleImputer
 from sklearn.compose import ColumnTransformer
-from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.cluster import KMeans
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
-class AggregateFeatures(BaseEstimator, TransformerMixin):
-    def fit(self, X, y=None):
-        return self
-    def transform(self, X):
-        agg = X.groupby('CustomerId').agg({
-            'Amount': ['sum', 'mean', 'count', 'std']
-        })
-        agg.columns = ['total_amount', 'avg_amount', 'txn_count', 'std_amount']
-        agg.reset_index(inplace=True)
-        return agg
+WINDOW_DAYS = 30
 
-class DateFeatures(BaseEstimator, TransformerMixin):
-    def fit(self, X, y=None):
-        return self
-    def transform(self, X):
-        X = X.copy()
-        X['TransactionStartTime'] = pd.to_datetime(X['TransactionStartTime'])
-        X['txn_hour'] = X['TransactionStartTime'].dt.hour
-        X['txn_day'] = X['TransactionStartTime'].dt.day
-        X['txn_month'] = X['TransactionStartTime'].dt.month
-        X['txn_year'] = X['TransactionStartTime'].dt.year
-        return X
+# One row per customer. The API and predict.py use this same list.
+FEATURES = [
+    "days_since_last",
+    "days_since_first",
+    "transaction_count",
+    "total_value",
+    "active_days",
+    "category_count",
+    "credit_share",
+]
+SKEWED = ["transaction_count", "total_value", "active_days"]
 
-def build_pipeline():
-    num_features = ['Amount', 'Value']  # purely numerical
-    cat_features = ['ProductCategory', 'ChannelId', 'CountryCode']
 
-    num_pipeline = Pipeline([
-        ('imputer', SimpleImputer(strategy='median')),
-        ('scaler', StandardScaler())
-    ])
-    cat_pipeline = Pipeline([
-        ('imputer', SimpleImputer(strategy='most_frequent')),
-        ('encoder', OneHotEncoder(handle_unknown='ignore'))
-    ])
-    preprocessor = ColumnTransformer([
-        ('num', num_pipeline, num_features),
-        ('cat', cat_pipeline, cat_features)
-    ])
-    pipeline = Pipeline([
-        ('date_features', DateFeatures()),
-        ('preprocessor', preprocessor)
-    ])
-    return pipeline
+def parse_times(df):
+    return pd.to_datetime(df["TransactionStartTime"], utc=True)
 
-def compute_rfm(df, snapshot_date):
-    df['TransactionStartTime'] = pd.to_datetime(df['TransactionStartTime']).dt.tz_localize(None)
-    snapshot_date = pd.to_datetime(snapshot_date).tz_localize(None)
-    rfm = df.groupby('CustomerId').agg({
-        'TransactionStartTime': lambda x: (snapshot_date - x.max()).days,
-        'TransactionId': 'count',
-        'Amount': 'sum'
+
+def build_customer_features(df, cutoff):
+    """Summarise each customer using only transactions up to the cutoff."""
+    times = parse_times(df)
+    past = df.assign(
+        time=times, day=times.dt.floor("D"), is_credit=df["Amount"] < 0
+    )[times <= cutoff]
+    grouped = past.groupby("CustomerId")
+    features = pd.DataFrame({
+        "days_since_last": (cutoff - grouped["time"].max()).dt.days,
+        "days_since_first": (cutoff - grouped["time"].min()).dt.days,
+        "transaction_count": grouped.size(),
+        "total_value": grouped["Value"].sum(),
+        "active_days": grouped["day"].nunique(),
+        "category_count": grouped["ProductCategory"].nunique(),
+        "credit_share": grouped["is_credit"].mean(),
     })
-    rfm.columns = ['Recency', 'Frequency', 'Monetary']
-    return rfm
+    return features[FEATURES]
 
-def assign_high_risk(rfm):
-    scaler = StandardScaler()
-    rfm_scaled = scaler.fit_transform(rfm)
-    kmeans = KMeans(n_clusters=3, random_state=42)
-    clusters = kmeans.fit_predict(rfm_scaled)
-    rfm['cluster'] = clusters
-    
-    # Compute average frequency+monetary per cluster
-    cluster_stats = rfm.groupby('cluster')[['Frequency', 'Monetary']].mean()
-    cluster_stats['score'] = cluster_stats['Frequency'] + cluster_stats['Monetary']
-    high_risk_cluster = cluster_stats['score'].idxmin()  # lowest combined score
-    
-    rfm['is_high_risk'] = (rfm['cluster'] == high_risk_cluster).astype(int)
-    return rfm[['is_high_risk', 'cluster']]  # Keep cluster for analysis
+
+def build_dataset(df, window_days=WINDOW_DAYS):
+    """Return (features, label). Label 1 = no transactions in the last window_days."""
+    times = parse_times(df)
+    cutoff = times.max() - pd.Timedelta(days=window_days)
+    features = build_customer_features(df, cutoff)
+    active_later = set(df.loc[times > cutoff, "CustomerId"])
+    label = pd.Series(
+        [int(c not in active_later) for c in features.index],
+        index=features.index, name="is_inactive",
+    )
+    return features, label
+
+
+def build_preprocessor(columns=None):
+    """Scale features, taking logs of the very skewed ones first."""
+    columns = columns or FEATURES
+    skewed = [c for c in columns if c in SKEWED]
+    other = [c for c in columns if c not in SKEWED]
+    return ColumnTransformer([
+        ("skewed", make_pipeline(FunctionTransformer(np.log1p), StandardScaler()), skewed),
+        ("other", StandardScaler(), other),
+    ])
